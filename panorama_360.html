@@ -1,0 +1,512 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>360° Панорама</title>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js"></script>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;overflow:hidden;background:#000;color:#fff;
+    font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
+  #video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;z-index:0}
+  #overlay{position:fixed;inset:0;z-index:1;pointer-events:none}
+  .hud{position:fixed;z-index:2;left:50%;transform:translateX(-50%);
+       background:rgba(0,0,0,.72);padding:12px 22px;border-radius:22px;
+       text-align:center;backdrop-filter:blur(8px)}
+  #info{top:16px;min-width:220px}
+  #info .step{font-size:12px;letter-spacing:.5px;opacity:.7;text-transform:uppercase}
+  #info .big{font-size:22px;font-weight:700;margin-top:2px}
+  #progress{font-size:12px;color:#8bd;margin-top:6px;min-height:14px}
+  #thumbs{position:fixed;top:110px;right:10px;z-index:3;
+          display:flex;flex-direction:column;gap:6px;max-height:60vh;overflow:auto}
+  #thumbs img{width:56px;height:56px;object-fit:cover;border-radius:8px;
+              border:2px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.5)}
+  #controls{position:fixed;bottom:20px;right:16px;z-index:3;
+            display:flex;flex-direction:column;gap:10px}
+  button{padding:14px 22px;border-radius:14px;border:none;font-size:15px;
+         font-weight:600;cursor:pointer;background:#007AFF;color:#fff;
+         box-shadow:0 4px 12px rgba(0,122,255,.35)}
+  button:disabled{background:#4a4a4a;box-shadow:none;cursor:not-allowed}
+  button.sec{background:#2a2a2a;box-shadow:none}
+  .screen{position:fixed;inset:0;z-index:10;background:#000;display:flex;
+          flex-direction:column;align-items:center;justify-content:center;
+          gap:18px;padding:24px;text-align:center}
+  .screen h1{font-size:28px}
+  .screen p{max-width:340px;line-height:1.55;color:#b8b8b8;font-size:15px}
+  #result{z-index:20;display:none}
+  #result img{max-width:100%;max-height:65vh;border-radius:8px}
+  #result .row{display:flex;gap:10px}
+  #result .row button{flex:1}
+</style>
+</head>
+<body>
+
+<video id="video" autoplay muted playsinline></video>
+<canvas id="overlay"></canvas>
+
+<div id="info" class="hud" style="display:none">
+  <div class="step" id="stepLabel">Снимок 1 / 10</div>
+  <div class="big" id="angleLabel">—</div>
+  <div id="progress"></div>
+</div>
+
+<div id="thumbs"></div>
+
+<div id="controls" style="display:none">
+  <button id="btnCapture">📸 Снять</button>
+  <button id="btnStitch" class="sec" disabled>Сшить</button>
+</div>
+
+<div id="startScreen" class="screen">
+  <h1>🌐 360° Панорама</h1>
+  <p>Держите телефон вертикально. Медленно поворачивайтесь вокруг себя —
+     приложение подскажет стрелкой, куда смотреть и когда снять.</p>
+  <div id="cvStatus" style="color:#b8b8b8;font-size:13px">Загрузка OpenCV...</div>
+  <button id="btnStart" disabled>Начать</button>
+</div>
+
+<div id="result" class="screen">
+  <h2>Панорама готова</h2>
+  <img id="resultImg" alt="panorama">
+  <div class="row" style="width:100%;max-width:340px">
+    <button id="btnDownload">Скачать</button>
+    <button id="btnRestart" class="sec">Заново</button>
+  </div>
+</div>
+
+<script>
+/* ═══════════ OpenCV.js загрузка ═══════════ */
+function checkCv(){
+  if (typeof cv !== 'undefined' && cv.Mat){
+    document.getElementById('cvStatus').textContent = '✓ OpenCV готов';
+    document.getElementById('btnStart').disabled = false;
+  } else setTimeout(checkCv, 200);
+}
+checkCv();
+
+/* ═══════════ Конфиг ═══════════ */
+const NUM_SHOTS  = 10;
+const ANGLE_STEP = 360 / NUM_SHOTS;
+const TOLERANCE  = 7;      // ±° для выравнивания
+const STABLE_MS  = 800;
+const FOV_DEG    = 65;     // гор. FOV камеры телефона
+const MAX_DIM    = 1000;   // даунскейл перед сшивкой
+
+/* ═══════════ DOM ═══════════ */
+const $ = id => document.getElementById(id);
+const video=$('video'), canvas=$('overlay'), ctx=canvas.getContext('2d');
+const info=$('info'), stepLabel=$('stepLabel'), angleLabel=$('angleLabel'), progressEl=$('progress');
+const thumbs=$('thumbs'), controls=$('controls');
+const btnCapture=$('btnCapture'), btnStitch=$('btnStitch');
+const startScreen=$('startScreen'), btnStart=$('btnStart');
+const result=$('result'), resultImg=$('resultImg');
+const btnDownload=$('btnDownload'), btnRestart=$('btnRestart');
+
+/* ═══════════ Состояние ═══════════ */
+let currentHeading=null, startHeading=null;
+let targetIndex=0, captured=[], autoTimer=null, isCapturing=false;
+
+/* ═══════════ Запуск ═══════════ */
+btnStart.onclick = async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video:{ facingMode:'environment', width:{ideal:1920}, height:{ideal:1080} },
+      audio:false
+    });
+    video.srcObject = stream;
+    await video.play();
+    while (!video.videoWidth) await new Promise(r=>setTimeout(r,40));
+
+    if (typeof DeviceOrientationEvent !== 'undefined' &&
+        typeof DeviceOrientationEvent.requestPermission === 'function') {
+      try { await DeviceOrientationEvent.requestPermission(); } catch(e){}
+    }
+    addEventListener('deviceorientation', onOrient, true);
+
+    startScreen.style.display = 'none';
+    info.style.display = 'block';
+    controls.style.display = 'flex';
+    resizeCanvas();
+    tick();
+    try { await navigator.wakeLock.request('screen'); } catch(e){}
+  } catch (err) { alert('Нет доступа к камере: ' + err.message); }
+};
+
+/* ═══════════ Гироскоп ═══════════ */
+function onOrient(e){
+  let h = null;
+  if (typeof e.webkitCompassHeading === 'number') h = e.webkitCompassHeading;
+  else if (e.alpha !== null && e.absolute !== false) h = (360 - e.alpha) % 360;
+  if (h === null || isNaN(h)) return;
+  currentHeading = h;
+  if (startHeading === null)
+    startHeading = ((h - targetIndex * ANGLE_STEP) % 360 + 360) % 360;
+}
+function angleDiff(a,b){
+  let d = a-b;
+  while (d >  180) d -= 360;
+  while (d < -180) d += 360;
+  return d;
+}
+function targetAngle(){
+  return startHeading === null ? null : (startHeading + targetIndex*ANGLE_STEP) % 360;
+}
+function resizeCanvas(){
+  const dpr = devicePixelRatio || 1;
+  canvas.width  = innerWidth  * dpr;
+  canvas.height = innerHeight * dpr;
+  canvas.style.width  = innerWidth  + 'px';
+  canvas.style.height = innerHeight + 'px';
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+}
+addEventListener('resize', resizeCanvas);
+
+/* ═══════════ Гид ═══════════ */
+function tick(){
+  if (startScreen.style.display === 'none' && result.style.display !== 'flex') draw();
+  requestAnimationFrame(tick);
+}
+function draw(){
+  ctx.clearRect(0,0,innerWidth,innerHeight);
+  const cx = innerWidth/2, cy = innerHeight/2;
+  const target = targetAngle();
+  stepLabel.textContent = `Снимок ${targetIndex+1} / ${NUM_SHOTS}`;
+
+  if (currentHeading === null || target === null){
+    angleLabel.textContent = 'Нажмите «Снять»';
+    drawAim(cx,cy,false);
+    return;
+  }
+  const diff = angleDiff(target, currentHeading);
+  const aligned = Math.abs(diff) < TOLERANCE;
+  angleLabel.textContent = `${currentHeading.toFixed(0)}° → ${target.toFixed(0)}°`;
+  drawAim(cx,cy,aligned);
+
+  if (!aligned){
+    const dir = diff > 0 ? 1 : -1;
+    drawArrow(cx + dir*Math.min(innerWidth*0.32, 160), cy, dir);
+    ctx.fillStyle='#fff'; ctx.textAlign='center';
+    ctx.font='600 17px -apple-system,sans-serif';
+    ctx.fillText(diff > 0 ? '⟳  вправо' : '⟲  влево', cx, cy+130);
+    ctx.font='15px -apple-system,sans-serif';
+    ctx.fillStyle='rgba(255,255,255,.7)';
+    ctx.fillText(`${Math.abs(diff).toFixed(0)}°`, cx, cy+155);
+    if (autoTimer){ clearTimeout(autoTimer); autoTimer = null; }
+  } else if (!isCapturing && targetIndex < NUM_SHOTS){
+    if (!autoTimer) autoTimer = setTimeout(()=>{ autoTimer=null; capture(); }, STABLE_MS);
+  }
+}
+function drawAim(cx,cy,aligned){
+  ctx.strokeStyle = aligned ? '#0f9' : 'rgba(255,255,255,.9)';
+  ctx.lineWidth   = aligned ? 4 : 2;
+  ctx.beginPath(); ctx.arc(cx,cy,38,0,Math.PI*2); ctx.stroke();
+  ctx.strokeStyle='rgba(255,255,255,.5)'; ctx.lineWidth=1;
+  ctx.beginPath();
+  ctx.moveTo(cx-58,cy); ctx.lineTo(cx-44,cy);
+  ctx.moveTo(cx+44,cy); ctx.lineTo(cx+58,cy);
+  ctx.moveTo(cx,cy-58); ctx.lineTo(cx,cy-44);
+  ctx.moveTo(cx,cy+44); ctx.lineTo(cx,cy+58);
+  ctx.stroke();
+  if (aligned){
+    ctx.fillStyle='#0f9'; ctx.textAlign='center';
+    ctx.font='600 16px -apple-system,sans-serif';
+    ctx.fillText('держите...', cx, cy+130);
+  }
+}
+function drawArrow(x,y,dir){
+  ctx.save(); ctx.translate(x,y); ctx.fillStyle='#007AFF';
+  ctx.beginPath();
+  if (dir>0){ ctx.moveTo(-14,-14); ctx.lineTo(14,0); ctx.lineTo(-14,14); }
+  else      { ctx.moveTo( 14,-14); ctx.lineTo(-14,0); ctx.lineTo( 14,14); }
+  ctx.closePath(); ctx.fill(); ctx.restore();
+}
+
+/* ═══════════ Съёмка ═══════════ */
+btnCapture.onclick = capture;
+async function capture(){
+  if (isCapturing || targetIndex >= NUM_SHOTS) return;
+  isCapturing = true;
+  if (autoTimer){ clearTimeout(autoTimer); autoTimer = null; }
+
+  ctx.fillStyle='rgba(255,255,255,.8)';
+  ctx.fillRect(0,0,innerWidth,innerHeight);
+
+  const c = document.createElement('canvas');
+  c.width = video.videoWidth; c.height = video.videoHeight;
+  c.getContext('2d').drawImage(video,0,0);
+  const blob = await new Promise(r => c.toBlob(r,'image/jpeg',0.92));
+
+  captured.push(blob);
+  const im = document.createElement('img');
+  im.src = URL.createObjectURL(blob);
+  thumbs.appendChild(im);
+
+  targetIndex++;
+  if (targetIndex >= NUM_SHOTS){
+    btnCapture.disabled = true;
+    btnStitch.disabled = false;
+    stepLabel.textContent = 'Все снимки готовы';
+    angleLabel.textContent = 'Нажмите «Сшить»';
+    if (autoTimer){ clearTimeout(autoTimer); autoTimer = null; }
+  }
+  setTimeout(()=>{ isCapturing = false; }, 450);
+}
+
+/* ═══════════ Сшивание (клиент) ═══════════ */
+btnStitch.onclick = async () => {
+  btnStitch.disabled = true;
+  btnStitch.textContent = 'Сшиваем...';
+  angleLabel.textContent = 'Обработка...';
+
+  try {
+    const blob = await stitchPanorama(captured);
+    resultImg.src = URL.createObjectURL(blob);
+    result.style.display = 'flex';
+    progressEl.textContent = '';
+    btnDownload.onclick = () => {
+      const a = document.createElement('a');
+      a.href = resultImg.src; a.download = 'panorama_360.jpg'; a.click();
+    };
+  } catch(e){
+    console.error(e);
+    alert('Ошибка сшивания: ' + e.message);
+    btnStitch.disabled = false;
+    btnStitch.textContent = 'Сшить';
+    progressEl.textContent = '';
+  }
+};
+
+async function stitchPanorama(blobs){
+  /* 1) Загрузка в cv.Mat */
+  progressEl.textContent = 'Загрузка фото...';
+  await sleep(0);
+  const mats = [];
+  for (const b of blobs) mats.push(await blobToMat(b));
+
+  /* 2) Оценка фокусного + цилиндрическая проекция */
+  const W0 = mats[0].cols;
+  const f  = W0 / (2 * Math.tan(FOV_DEG * Math.PI / 360));
+
+  progressEl.textContent = 'Цилиндрическая проекция...';
+  await sleep(0);
+  const cyls = mats.map(m => cylindricalProjection(m, f));
+  mats.forEach(m => m.delete());
+
+  /* 3) Поиск горизонтальных сдвигов */
+  progressEl.textContent = 'Поиск перекрытий...';
+  await sleep(0);
+  const shifts = [0];
+  for (let i = 1; i < cyls.length; i++){
+    const s = findShift(cyls[i-1], cyls[i]);
+    shifts.push(shifts[i-1] + s);
+  }
+
+  const W = cyls[0].cols, H = cyls[0].rows;
+  const totalW = Math.round(shifts[shifts.length-1] + W);
+
+  /* 4) Веса (линейные рампы на перекрытиях) */
+  progressEl.textContent = 'Склейка...';
+  await sleep(0);
+  const allWeights = [];
+  for (let i = 0; i < cyls.length; i++){
+    const w = new Float32Array(W);
+    const lO = i === 0 ? 0 : (W - (shifts[i] - shifts[i-1]));
+    const rO = i === cyls.length-1 ? 0 : (W - (shifts[i+1] - shifts[i]));
+    for (let x = 0; x < W; x++){
+      const lw = lO > 0 ? Math.min(1, x / lO) : 1;
+      const rw = rO > 0 ? Math.min(1, (W-1-x) / rO) : 1;
+      w[x] = lw * rw;
+    }
+    allWeights.push(w);
+  }
+
+  /* 5) Композит с накоплением */
+  const totalWeight = new Float32Array(totalW);
+  const accum = new Float32Array(totalW * H * 3);
+
+  for (let i = 0; i < cyls.length; i++){
+    const img = cyls[i];
+    const off = Math.round(shifts[i]);
+    const wt  = allWeights[i];
+    const data = img.data;
+
+    for (let x = 0; x < W; x++){
+      const px = off + x;
+      if (px < totalW) totalWeight[px] += wt[x];
+    }
+    for (let y = 0; y < H; y++){
+      const rowSrc = y * W * 3;
+      const rowDst = y * totalW * 3;
+      for (let x = 0; x < W; x++){
+        const w = wt[x];
+        if (w <= 0) continue;
+        const s = rowSrc + x*3;
+        const d = rowDst + (off + x)*3;
+        accum[d+0] += data[s+0] * w;
+        accum[d+1] += data[s+1] * w;
+        accum[d+2] += data[s+2] * w;
+      }
+    }
+    cyls[i].delete();  // освобождаем по ходу
+  }
+
+  /* 6) Нормализация */
+  progressEl.textContent = 'Нормализация...';
+  await sleep(0);
+  const pano = new cv.Mat(H, totalW, cv.CV_8UC3);
+  const pd = pano.data;
+  for (let y = 0; y < H; y++){
+    const base = y * totalW * 3;
+    for (let x = 0; x < totalW; x++){
+      const tw = totalWeight[x];
+      if (tw > 1e-6){
+        const i = base + x*3;
+        pd[i+0] = Math.min(255, Math.round(accum[i+0]/tw));
+        pd[i+1] = Math.min(255, Math.round(accum[i+1]/tw));
+        pd[i+2] = Math.min(255, Math.round(accum[i+2]/tw));
+      }
+    }
+  }
+
+  /* 7) Автообрезка + выгрузка */
+  progressEl.textContent = 'Обрезка...';
+  await sleep(0);
+  const cropped = autoCrop(pano);
+  pano.delete();
+
+  const blob = await matToBlob(cropped);
+  cropped.delete();
+  return blob;
+}
+
+/* ═══════════ Утилиты ═══════════ */
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function blobToMat(blob){
+  const bmp = await createImageBitmap(blob);
+  const sc = Math.min(1, MAX_DIM / Math.max(bmp.width, bmp.height));
+  const w = Math.round(bmp.width*sc), h = Math.round(bmp.height*sc);
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  c.getContext('2d').drawImage(bmp, 0, 0, w, h);
+  const id = c.getContext('2d').getImageData(0, 0, w, h);
+  const rgba = cv.matFromImageData(id);
+  const rgb = new cv.Mat();
+  cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);
+  rgba.delete();
+  return rgb;
+}
+
+async function matToBlob(mat){
+  const W = mat.cols, H = mat.rows;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const cctx = c.getContext('2d');
+  const rgba = new Uint8ClampedArray(W * H * 4);
+  const d = mat.data;
+  for (let i = 0; i < W * H; i++){
+    rgba[i*4+0] = d[i*3+0];
+    rgba[i*4+1] = d[i*3+1];
+    rgba[i*4+2] = d[i*3+2];
+    rgba[i*4+3] = 255;
+  }
+  cctx.putImageData(new ImageData(rgba, W, H), 0, 0);
+  return new Promise(r => c.toBlob(r, 'image/jpeg', 0.92));
+}
+
+function cylindricalProjection(src, f){
+  const W = src.cols, H = src.rows;
+  const thetaMax = Math.atan(W / (2 * f));
+  const outW = Math.round(2 * f * thetaMax);
+  const outH = H;                       // 1:1 в центре
+
+  const mapX = new cv.Mat(outH, outW, cv.CV_32F);
+  const mapY = new cv.Mat(outH, outW, cv.CV_32F);
+  const mx = mapX.data32F, my = mapY.data32F;
+  const cx = outW / 2, cy = outH / 2;
+  const srcCx = W / 2, srcCy = H / 2;
+
+  for (let y = 0; y < outH; y++){
+    for (let x = 0; x < outW; x++){
+      const theta = (x - cx) / f;
+      const h     = (y - cy) / f;
+      const cosT  = Math.cos(theta);
+      mx[y * outW + x] = f * Math.tan(theta) + srcCx;
+      my[y * outW + x] = f * h / cosT + srcCy;
+    }
+  }
+
+  const dst = new cv.Mat();
+  cv.remap(src, dst, mapX, mapY, cv.INTER_LINEAR, cv.BORDER_CONSTANT,
+           new cv.Scalar(0,0,0,0));
+  mapX.delete(); mapY.delete();
+  return dst;
+}
+
+function findShift(imgA, imgB){
+  const H = imgA.rows, W = imgA.cols;
+  const bandH = Math.round(H * 0.5);
+  const y0 = Math.round((H - bandH) / 2);
+
+  // серые версии (быстрее и надёжнее)
+  const gA = new cv.Mat(), gB = new cv.Mat();
+  cv.cvtColor(imgA, gA, cv.COLOR_RGB2GRAY);
+  cv.cvtColor(imgB, gB, cv.COLOR_RGB2GRAY);
+
+  const templW = Math.round(W * 0.30);
+  const tmpl   = gB.roi(new cv.Rect(0, y0, templW, bandH));
+  const search = gA.roi(new cv.Rect(0, y0, W, bandH));
+
+  const res = new cv.Mat();
+  cv.matchTemplate(search, tmpl, res, cv.TM_CCOEFF_NORMED);
+  const mm = cv.minMaxLoc(res);
+  const shift = mm.maxLoc.x;
+
+  res.delete(); tmpl.delete(); search.delete();
+  gA.delete(); gB.delete();
+
+  // Санити-чек: разумный сдвиг для 10 кадров ≈ 55% ширины
+  const minS = Math.round(W * 0.35), maxS = Math.round(W * 0.85);
+  if (shift < minS) return minS;
+  if (shift > maxS) return maxS;
+  return shift;
+}
+
+function autoCrop(mat){
+  const H = mat.rows, W = mat.cols;
+  const d = mat.data;
+  let minX = W, minY = H, maxX = 0, maxY = 0;
+  for (let y = 0; y < H; y++){
+    for (let x = 0; x < W; x++){
+      const i = (y*W + x)*3;
+      if (d[i] > 5 || d[i+1] > 5 || d[i+2] > 5){
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (minX >= maxX || minY >= maxY) return mat.clone();
+  const roi = mat.roi(new cv.Rect(minX, minY, maxX-minX+1, maxY-minY+1));
+  const out = roi.clone();
+  roi.delete();
+  return out;
+}
+
+/* ═══════════ Рестарт ═══════════ */
+btnRestart.onclick = () => {
+  result.style.display = 'none';
+  captured = []; targetIndex = 0;
+  startHeading = null; currentHeading = null;
+  thumbs.innerHTML = '';
+  btnCapture.disabled = false;
+  btnStitch.disabled  = true;
+  btnStitch.textContent = 'Сшить';
+  if (autoTimer){ clearTimeout(autoTimer); autoTimer = null; }
+  progressEl.textContent = '';
+};
+</script>
+</body>
+</html>
